@@ -42,47 +42,82 @@ function noteKeyOf(url) {
   return m ? m[1] : null;
 }
 
-const PUBLIC_PROXIES = [
-  u => 'https://api.allorigins.win/raw?url=' + encodeURIComponent(u),
-  u => 'https://api.codetabs.com/v1/proxy/?quest=' + encodeURIComponent(u),
-];
-
-function proxyChain() {
-  const chain = [];
+// 本文を取りに行く方法を、上から順番に試す
+function fetchPlans(url) {
+  const key = noteKeyOf(url);
+  const api = key ? 'https://note.com/api/v3/notes/' + key : null;
+  const enc = encodeURIComponent;
+  const plans = [];
   if (settings.proxy) {
-    const base = settings.proxy.replace(/\/$/, '');
-    chain.push(u => base + '/?url=' + encodeURIComponent(u));
+    const base = settings.proxy.replace(/\/$/, '') + '/?url=';
+    if (api) plans.push({ name: '自分のサーバー', url: base + enc(api), parse: parseNoteApi });
+    plans.push({ name: '自分のサーバー(ページ)', url: base + enc(url), parse: parseHtmlPage });
   }
-  chain.push(u => u); // 直接（ブラウザの制限で失敗することが多い）
-  return chain.concat(PUBLIC_PROXIES);
+  if (api) plans.push({ name: '直接', url: api, parse: parseNoteApi });
+  plans.push({
+    name: 'Jina',
+    url: 'https://r.jina.ai/' + url,
+    headers: { 'X-Target-Selector': '.note-common-styles__textnote-body' },
+    parse: parseJina,
+  });
+  plans.push({ name: 'Jina(全体)', url: 'https://r.jina.ai/' + url, parse: parseJina });
+  if (api) {
+    plans.push({ name: 'allorigins', url: 'https://api.allorigins.win/raw?url=' + enc(api), parse: parseNoteApi });
+    plans.push({ name: 'codetabs', url: 'https://api.codetabs.com/v1/proxy/?quest=' + enc(api), parse: parseNoteApi });
+  }
+  plans.push({ name: 'allorigins(ページ)', url: 'https://api.allorigins.win/raw?url=' + enc(url), parse: parseHtmlPage });
+  return plans;
 }
 
-async function fetchText(url, ms = 15000) {
+async function fetchText(url, headers = {}, ms = 12000) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), ms);
   try {
-    const res = await fetch(url, { signal: ctrl.signal, credentials: 'omit' });
+    const res = await fetch(url, { signal: ctrl.signal, credentials: 'omit', headers });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     return await res.text();
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('時間切れ');
+    if (e instanceof TypeError) throw new Error('接続できない');
+    throw e;
   } finally { clearTimeout(timer); }
 }
 
 async function fetchArticle(url) {
-  const key = noteKeyOf(url);
-  const targets = [];
-  if (key) targets.push({ kind: 'api', url: 'https://note.com/api/v3/notes/' + key });
-  targets.push({ kind: 'html', url });
-
-  for (const t of targets) {
-    for (const via of proxyChain()) {
-      try {
-        const raw = await fetchText(via(t.url));
-        const parsed = t.kind === 'api' ? parseNoteApi(raw) : parseHtmlPage(raw);
-        if (parsed && parsed.text && parsed.text.length > 20) return parsed;
-      } catch (e) { /* 次の方法を試す */ }
+  const log = [];
+  for (const p of fetchPlans(url)) {
+    try {
+      const raw = await fetchText(p.url, p.headers);
+      const parsed = p.parse(raw);
+      if (parsed && parsed.text && parsed.text.length > 20) return parsed;
+      log.push(p.name + ': 本文が見つからない');
+    } catch (e) {
+      log.push(p.name + ': ' + (e.message || e));
     }
   }
-  throw new Error('本文を取得できませんでした');
+  const err = new Error('本文を取得できませんでした');
+  err.log = log;
+  throw err;
+}
+
+// Jina Reader の結果（Title: … / Markdown Content: …）から本文を取り出す
+function parseJina(raw) {
+  const title = (raw.match(/^Title:\s*(.*)$/m) || [])[1] || '';
+  const i = raw.indexOf('Markdown Content:');
+  let md = i >= 0 ? raw.slice(i + 'Markdown Content:'.length) : raw;
+  md = md
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')          // 画像
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')       // リンクは文字だけ残す
+    .replace(/^\s*(#{1,6}|[-*+]|>|\d+\.)\s+/gm, '') // 見出し・箇条書き・引用の記号
+    .replace(/[*_`~]{1,3}/g, '')
+    .replace(/^\s*https?:\/\/\S+\s*$/gm, '')
+    .replace(/^[=\-]{3,}\s*$/gm, '');
+  const text = md.split('\n').map(s => s.trim()).filter(Boolean).join('\n');
+  const t = title.replace(/[｜|]\s*note\s*$/i, '').trim();
+  const cut = t.lastIndexOf('｜');
+  return cut > 0
+    ? { title: t.slice(0, cut).trim(), author: t.slice(cut + 1).trim(), text }
+    : { title: t, author: '', text };
 }
 
 function parseNoteApi(raw) {
@@ -154,6 +189,7 @@ async function loadArticle(a) {
     toast('追加しました：' + a.title.slice(0, 30));
   } catch (e) {
     a.status = 'error';
+    a.errorLog = e.log || [String(e.message || e)];
     toast('本文を取れませんでした。「本文を貼る」で追加できます');
   }
   saveArticles();
@@ -337,7 +373,8 @@ function render() {
     const pct = progressOf(a);
     let meta;
     if (a.status === 'loading') meta = '本文を読み込み中…';
-    else if (a.status === 'error') meta = '<span class="err">本文を取得できませんでした</span>';
+    else if (a.status === 'error') meta = '<span class="err">本文を取得できませんでした</span>' +
+      (openMenuId === a.id && a.errorLog ? '<div class="errlog">' + a.errorLog.map(esc).join('<br>') + '</div>' : '');
     else meta = [a.author, a.done ? '聞き終わり' : pct > 0 ? `${pct}% まで聞いた` : '未読', `約${Math.max(1, Math.round(a.text.length / 350))}分`]
       .filter(Boolean).map(esc).join(' ・ ');
     const actions = openMenuId === a.id ? `

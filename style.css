@@ -122,3 +122,4 @@ dialog .danger { color: #c0392b; }
   max-width: 90vw; text-align: center;
 }
 .toast.show { opacity: 1; }
+.item .errlog { font-size: 11px; color: var(--sub); margin-top: 4px; line-height: 1.5; }

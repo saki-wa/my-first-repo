@@ -1,5 +1,5 @@
 // アプリの画面をキャッシュして、電波がなくても開けるようにする
-const CACHE = 'yomiage-v1';
+const CACHE = 'yomiage-v2';
 const FILES = [
   './',
   './index.html',
